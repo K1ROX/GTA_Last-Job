@@ -1,0 +1,2528 @@
+import pygame
+import math
+import random
+import time
+import os
+import cProfile
+import pstats
+import inspect
+
+# Запускаємо профайл і зберігаємо в змінну
+profiler = cProfile.Profile()
+profiler.enable()
+
+pygame.init()
+pygame.font.init()
+pygame.mixer.init()
+
+# -------------------- CONFIG --------------------
+WIDTH, HEIGHT = 1920, 1080
+WORLD_CELLS_X = 750
+WORLD_CELLS_Y = 500
+TILE_SIZE = 50
+
+screen = pygame.display.set_mode((WIDTH, HEIGHT), pygame.FULLSCREEN)
+x_center, y_center = WIDTH // 2, HEIGHT // 2
+
+FONT = pygame.font.SysFont("consolas", 18)
+BIG_FONT = pygame.font.SysFont("impact", 30)
+Clock = pygame.time.Clock()
+
+pygame.mixer.set_num_channels(126)
+
+# -------------------- World data --------------------
+game_map = {}  # {(x, y): Block}
+entities = {}  # {(x, y): [Entity, ...]}
+
+alert_surf = pygame.Surface((1920, 1080), pygame.SRCALPHA)
+alert_time = 0
+alert_started_at = 0
+alert_text = "" 
+
+def alert(text, silent=False, colour=(255, 255, 255), time=5):
+    global alert_surf, alert_time, alert_started_at, alert_text
+    if not silent:
+        alert_sound.play()
+    text = str(text)
+    alert_text = text if not alert_text else alert_text+"\n\n"+text
+    alert_time = time
+    alert_started_at = time_now
+    alert_surf.fill((0, 0, 0, 0))
+    
+    black_shadow = BIG_FONT.render(alert_text, 1, (50, 50, 50))
+    main = BIG_FONT.render(alert_text, 1, colour, (0, 0, 0))
+    rect = main.get_rect(topleft=(50, 50))
+    pygame.draw.rect(alert_surf, (0, 0, 0), (rect.x-5, rect.y-5, rect.width+10, rect.height+10))
+    for x in (-2, 0, 2):
+        for y in (-2, 0, 2):
+            alert_surf.blit(black_shadow, (rect.x+x, rect.y+y))
+    alert_surf.blit(main, rect)
+
+
+
+
+def get_block(x, y, log=False, return_dict=False):
+    if (0 <= x < WORLD_CELLS_X and 0 <= y < WORLD_CELLS_Y):
+        block = game_map.get((x, y))
+        if not block:
+            return None
+        elif isinstance(block, Block):
+            return block
+        elif isinstance(block, Pickup):
+            return block
+        elif isinstance(block, dict):
+            if return_dict == False:
+                return block["block"]
+            else:
+                return block
+
+def set_block(x, y, block):
+    if not (0 <= x < WORLD_CELLS_X and 0 <= y < WORLD_CELLS_Y):
+        return
+    key = (x, y)
+    if block is None:
+        if key in game_map:
+            del game_map[key]
+    else:
+        game_map[key] = block
+
+def get_entities(x, y):
+    if not (0 <= x < WORLD_CELLS_X and 0 <= y < WORLD_CELLS_Y):
+        return []
+    return entities.get((x, y), [])
+
+def add_entity(x, y, entity):
+    if not (0 <= x < WORLD_CELLS_X and 0 <= y < WORLD_CELLS_Y):
+        return
+    key = (x, y)
+    if key not in entities:
+        entities[key] = []
+    if entity not in entities[key]:
+        entities[key].append(entity)
+
+def remove_entity(x, y, entity):
+    if not (0 <= x < WORLD_CELLS_X and 0 <= y < WORLD_CELLS_Y):
+        return
+    key = (x, y)
+    if key in entities and entity in entities[key]:
+        entities[key].remove(entity)
+        if not entities[key]:
+            del entities[key]
+
+# keep entities_list for easy iteration over all entities
+entities_set = set()
+lines = []
+particles = set()
+vehicles = set()
+
+# -------------------- Assets & UI --------------------
+opacity_50 = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
+opacity_50.set_alpha(128)
+
+# sounds (wrap in try/except to avoid crashes if files missing)
+def load_sound(path):
+    try:
+        return pygame.mixer.Sound(path)
+    except Exception as e:
+        print(e)
+
+pistol_shoot_sound = load_sound("assets/sounds/shoot_pistol.mp3")
+rifle_shoot_sound = load_sound("assets/sounds/shoot_rifle.wav")
+rifle_reload_sound = load_sound("assets/sounds/rifle_reload.mp3")
+pistol_reload_sound = load_sound("assets/sounds/pistol_reload.mp3")
+empty_ammo_sound = load_sound("assets/sounds/empty_ammo.mp3")
+punch_sound = load_sound("assets/sounds/punch.mp3")
+rpg_shoot_sound = load_sound("assets/sounds/shoot_rpg.mp3")
+rpg_reload_sound = load_sound("assets/sounds/rpg_reload.mp3")
+explosion_sound = load_sound("assets/sounds/explosion.mp3")
+honk_sound = load_sound("assets/sounds/honk.mp3")
+siren_sound = load_sound("assets/sounds/siren.mp3")
+door_close_sound = load_sound("assets/sounds/door_close.mp3")
+door_open_sound = load_sound("assets/sounds/door_open.mp3")
+car_door_close_sound = load_sound("assets/sounds/car_door_close.mp3")
+car_door_open_sound = load_sound("assets/sounds/car_door_open.mp3")
+woosh_sound = load_sound("assets/sounds/woosh.wav")
+car_driving_sound = load_sound("assets/sounds/car_driving.wav")
+car_engine_sound = load_sound("assets/sounds/engine.mp3")
+btn_click_sound = load_sound("assets/sounds/btn_click.mp3")
+mission_complete_sound = load_sound("assets/sounds/mission_complete.mp3")
+pickup_sound = load_sound("assets/sounds/pickup.mp3")
+
+alert_sound = load_sound("assets/sounds/alert.wav")
+
+siren_ch = pygame.mixer.Channel(0)
+
+engine_ch = pygame.mixer.Channel(1)
+
+driving_ch = pygame.mixer.Channel(2)
+
+pistol_img = pygame.image.load("assets/images/pistol.png").convert_alpha()
+pistol_img = pygame.transform.smoothscale(pistol_img, (200, 100))
+fist_img = pygame.image.load("assets/images/fist.png").convert_alpha()
+fist_img = pygame.transform.smoothscale(fist_img, (200, 100))
+RPG_img = pygame.image.load("assets/images/RPG.png").convert_alpha()
+RPG_img = pygame.transform.smoothscale(RPG_img, (200, 100))
+rifle_img = pygame.image.load("assets/images/rifle.png").convert_alpha()
+rifle_img = pygame.transform.smoothscale(rifle_img, (200, 100))
+
+mission_pickup_img = pygame.image.load("assets/images/mission_pickup.png").convert_alpha()
+
+def load(filename):
+    return pygame.mixer.Sound(f"assets/sounds/talking/{filename}")
+
+talking_sounds = [
+    load(file)
+    for file in os.listdir("assets/sounds/talking")
+    if file.endswith((".wav", ".ogg", ".mp3"))
+]
+
+if explosion_sound:
+    explosion_sound.play()
+    pygame.time.wait(200)
+
+todo = []
+
+def do(task, after=1):
+    if not callable(task):
+        frame = inspect.stack()[1]
+        print("BAD TASK:", task, type(task))
+        print("FILE:", frame.filename)
+        print("LINE:", frame.lineno)
+        print("CODE:", frame.code_context)
+        return
+    todo.append((task, time_now + after))
+
+
+# -------------------- Game objects (Block, Pickup, Door, Entity, etc) --------------------
+class Pickup:
+    def __init__(self, x, y, type="", to=(0, 0), play_mission=None, map_obj=None):
+        self.x = x
+        self.y = y
+        self.rect = pygame.Rect(x * TILE_SIZE, y * TILE_SIZE, TILE_SIZE, TILE_SIZE)
+        self.collideable = False
+        self.interactable = False
+        self.surf = pygame.Surface((TILE_SIZE, TILE_SIZE), pygame.SRCALPHA)
+        self.surf.fill((0, 0, 0, 0))
+        self.last_picked_up = 0
+        self.becomes_active_after = 0
+        self.active = True
+        self.type = type
+        self.opacity = 255
+        self.opacity_going_down = True
+
+        if type.lower() == "health":
+            points = [
+                (25, 40),
+                (10, 25),
+                (10, 15),
+                (15, 10),
+                (25, 20),
+                (35, 10),
+                (40, 15),
+                (40, 25),
+            ]
+            self.becomes_active_after = 30
+            pygame.draw.polygon(self.surf, (220, 20, 60), points)
+        if type.lower() == "tp":
+            points = [
+                (15, 10),
+                (35, 10),
+                (25, 50)
+            ]
+            self.to = to
+            pygame.draw.polygon(self.surf, (227, 237, 28), points)
+        if type.lower() == "mission":
+            # створюємо градієнт поверх self.surf
+            self.surf.blit(mission_pickup_img, (0, 0))
+            self.play_mission = play_mission
+            if not map_obj:
+                self.map_obj = Map_obj(pink_circle, self.x, self.y)
+            else:
+                self.map_obj = map_obj
+        # place into the world
+        block = get_block(x, y)
+        if not block:
+            set_block(x, y, self)
+        else:
+            set_block(x, y, {"block": block, "pickup": self})
+
+    def on_pickup(self, entity):
+        #if entity is not Player:
+        #    return
+        if not self.active:
+            return
+        if Player.objective:
+            if self is Player.objective.obj:
+                Player.objective.obj = None
+            if isinstance(Player.objective.obj, set):
+                if self in Player.objective.obj:
+                    Player.objective.obj.remove(self)
+        self.active = False
+        if self.type == "health":
+            pickup_sound.play()
+            entity.hp = entity.max_hp
+            self.last_picked_up = time_now
+            
+        if self.type == "tp":
+            entity.x = self.to[0] * TILE_SIZE + 25
+            entity.y = self.to[1] * TILE_SIZE + 25 # шоб по центру
+        if self.type == "mission":
+            if entity is Player:
+                if Player.onMission:
+                    return
+                self.play_mission()
+                self.remove()
+                map_objs.remove(self.map_obj)
+                del self
+
+    def remove(self):
+        block = get_block(self.x, self.y, return_dict=True)
+        if isinstance(block, Pickup):
+            set_block(self.x, self.y, None) 
+        elif isinstance(block, dict):
+            set_block(self.x, self.y, block["block"]) # залишаємо лише блок
+
+    def draw(self):
+        if not self.active:
+            return
+        if self.type == "mission" and Player.onMission:
+            return
+        self.surf.set_alpha(self.opacity)
+        screen.blit(self.surf, (self.x * TILE_SIZE + cam[0], self.y * TILE_SIZE + cam[1]))
+        if self.opacity_going_down:
+            self.opacity -= 4
+            if self.opacity < 50:
+                self.opacity_going_down = False
+        else:
+            self.opacity += 4
+            if self.opacity > 250:
+                self.opacity_going_down = True
+
+    def draw_for_minimap(self, surf):
+        return
+
+class Block:
+    def __init__(self, x, y, type=None, colour=(100, 100, 100), collideable=True):
+        self.x = x
+        self.y = y
+        self.colour = colour
+        self.rect = pygame.Rect(x * TILE_SIZE, y * TILE_SIZE, TILE_SIZE, TILE_SIZE)
+        self.interactable = False
+        self.collideable = collideable
+        #self.big = big
+        if type:
+            self.type = type
+            match type:
+                case "water":
+                    self.colour = (52, 107, 235)
+                    self.on_standing = lambda entity: (setattr(entity, 'speed', 0.5 if not entity.vehicle else 0.1) or setattr(entity, 'weapon', entity.punch))
+                    self.collideable = False
+                case "road":
+                    self.colour = (40, 40, 40) if colour == (100, 100, 100) else colour # типу щоб наше було вижче дефолтку
+                    def on_standing(entity):
+                        if isinstance(entity, Vehicle):
+                            entity.speed_modifier = 0.7
+                    self.on_standing = on_standing
+                    self.collideable = False
+                case "light_road":
+                    self.colour = (219,219,215) # типу щоб наше було вижче дефолтку
+                    def on_standing(entity):
+                        if isinstance(entity, Vehicle):
+                            entity.speed_modifier = 0.7
+                    self.on_standing = on_standing
+                    self.collideable = False
+                case "door_top":
+                    Door(x, y, anchor="top")
+                    return
+
+                case "door_bottom":
+                    Door(x, y, anchor="bottom")
+                    return
+                
+                case "door_right":
+                    Door(x, y, anchor="right")
+                    return  
+                
+                case "door_left":
+                    Door(x, y, anchor="left")
+                    return  
+        # store reference somewhere if needed
+        # place into world
+        set_block(x, y, self)
+
+    def draw(self):
+        pygame.draw.rect(screen, self.colour, (self.rect.x + cam[0], self.rect.y + cam[1], self.rect.width, self.rect.height))
+            
+
+    def draw_for_minimap(self, surf):
+        pygame.draw.rect(surf, self.colour, (self.x*2, self.y*2, 2, 2))
+class Door(Block):
+    def __init__(self, x, y, anchor="top", colour=(145, 94, 39)):
+        super().__init__(x, y, colour=colour)
+        self.interactable = True
+        self.open = False
+        self.anchor = anchor
+
+        self.base_x = x * TILE_SIZE
+        self.base_y = y * TILE_SIZE
+
+        if anchor == "top":
+            self.rect = pygame.Rect(self.base_x, self.base_y, TILE_SIZE, 10)
+        elif anchor == "bottom":
+            self.rect = pygame.Rect(self.base_x, self.base_y + TILE_SIZE - 10, TILE_SIZE, 10)
+        elif anchor == "left":
+            self.rect = pygame.Rect(self.base_x, self.base_y, 10, TILE_SIZE)
+        elif anchor == "right":
+            self.rect = pygame.Rect(self.base_x + TILE_SIZE - 10, self.base_y, 10, TILE_SIZE)
+
+    def interact(self):
+        if self.open:
+            if self.anchor == "top":
+                future_rect = pygame.Rect(self.base_x, self.base_y, TILE_SIZE, 10)
+            elif self.anchor == "bottom":
+                future_rect = pygame.Rect(self.base_x, self.base_y + TILE_SIZE - 10, TILE_SIZE, 10)
+            elif self.anchor == "left":
+                future_rect = pygame.Rect(self.base_x, self.base_y, 10, TILE_SIZE)
+            elif self.anchor == "right":
+                future_rect = pygame.Rect(self.base_x + TILE_SIZE - 10, self.base_y, 10, TILE_SIZE)
+        else:
+            if self.anchor == "top":
+                future_rect = pygame.Rect(self.base_x, self.base_y, 10, TILE_SIZE)
+            elif self.anchor == "bottom":
+                future_rect = pygame.Rect(self.base_x + TILE_SIZE - 10, self.base_y, 10, TILE_SIZE)
+            elif self.anchor == "left":
+                future_rect = pygame.Rect(self.base_x, self.base_y, TILE_SIZE, 10)
+            elif self.anchor == "right":
+                future_rect = pygame.Rect(self.base_x, self.base_y + TILE_SIZE - 10, TILE_SIZE, 10)
+
+        min_cx = future_rect.left // TILE_SIZE
+        max_cx = (future_rect.right - 1) // TILE_SIZE
+        min_cy = future_rect.top // TILE_SIZE
+        max_cy = (future_rect.bottom - 1) // TILE_SIZE
+
+        for cx in range(min_cx, max_cx + 1):
+            for cy in range(min_cy, max_cy + 1):
+                if 0 <= cx < WORLD_CELLS_X and 0 <= cy < WORLD_CELLS_Y:
+                    for entity in get_entities(cx, cy):
+                        if entity.check_collision_rect(future_rect):
+                            return False
+
+        self.rect = future_rect
+        self.open = not self.open
+        door_close_sound.play()
+        return True
+
+    def draw(self):
+        pygame.draw.rect(
+            screen,
+            self.colour,
+            (self.rect.x + cam[0], self.rect.y + cam[1], self.rect.width, self.rect.height)
+        )
+
+def kill_effect():
+    # cool kill effect like in gta 5
+    overlay_colour((100, 100, 150, 100), 0.2)
+
+# -------------------- Weapons, Rocket, Particle (kept mostly same) --------------------
+class Weapon:
+    def shoot(self, shooter):
+        if self.cooldown > 0:
+            return
+        if self.ammo <= 0:
+            self.cooldown = 0.3
+            if empty_ammo_sound:
+                empty_ammo_sound.play()
+                self.reload()
+            return
+        if self.shoot_sound:
+            self.shoot_sound.play()
+        angle = get_degrees(shooter.looking_towards[0] - shooter.x, shooter.looking_towards[1] - shooter.y)
+        angle += random.uniform(-self.recoil - int(self.recoil), self.recoil + int(self.recoil))
+        result = raycast((shooter.x, shooter.y), angle, shooter=shooter)
+        if result:
+            target, distance = result
+            if isinstance(target, Entity):
+                if target is Player:
+                    target.hp -= self.damage / 2
+                else:
+                    target.hp -= self.damage
+                if target.hp <= 0:
+                    target.remove()
+                    if shooter is Player:
+                        kill_effect()
+            a = circularize(angle, distance)
+            lines.append({
+                "x": shooter.x, "y": shooter.y,
+                "end_x": shooter.x + a[0],
+                "end_y": shooter.y + a[1],
+                "time_left": 0.5
+            })
+        else:
+            end = circularize(angle, 2000)
+            lines.append({
+                "x": shooter.x, "y": shooter.y,
+                "end_x": shooter.x + end[0],
+                "end_y": shooter.y + end[1],
+                "time_left": 0.5
+            })
+        self.cooldown = self.rate_of_fire
+        shooter.recoil += 1.2
+        self.ammo -= 1
+    def reload(self):
+        if self.magazines > 0:
+            self.magazines -= 1
+            if self.reload_sound:
+                self.reload_sound.play()
+            self.cooldown = self.reload_time
+            self.ammo = self.magazine_size
+
+class Pistol(Weapon):
+    def __init__(self, magazines=2):
+        self.damage = 10
+        self.rate_of_fire = 0.2
+        self.recoil = 2
+        self.cooldown = 0
+        self.shoot_sound = pistol_shoot_sound
+        self.reload_sound = pistol_reload_sound
+        self.magazine_size = 12
+        self.magazines = magazines
+        self.ammo = self.magazine_size
+        self.reload_time = 1.3
+
+class Rifle(Weapon):
+    def __init__(self, magazines=2):
+        self.damage = 20
+        self.rate_of_fire = 0.1
+        self.recoil = 1.5
+        self.cooldown = 0
+        self.shoot_sound = rifle_shoot_sound
+        self.reload_sound = rifle_reload_sound
+        self.magazine_size = 30
+        self.magazines = magazines
+        self.ammo = self.magazine_size
+        self.reload_time = 2
+
+class Punch(Weapon):
+    def __init__(self):
+        self.cooldown = 0
+        self.ammo = 1
+        self.magazine_size = 1
+        self.magazines = 0
+    def shoot(self, shooter):
+        if self.cooldown <= 0:
+            if punch_sound:
+                punch_sound.play()
+            self.cooldown = 0.5
+            dx, dy = circularize(shooter.rotation, 50)
+            end_x, end_y = shooter.x + dx, shooter.y + dy
+            lines.append({
+                "x": shooter.x, "y": shooter.y,
+                "end_x": end_x,
+                "end_y": end_y,
+                "time_left": 0.5
+            })
+            for e in get_entities(int(shooter.x // TILE_SIZE), int(shooter.y // TILE_SIZE))[:]:
+                if e.check_collision_point(end_x, end_y):
+                    e.hp -= 10
+    def reload(self):
+        return None
+
+class RPG(Weapon):
+    def __init__(self, magazines=5):
+        self.damage = 1000
+        self.rate_of_fire = 3
+        self.recoil = 2
+        self.cooldown = 0
+        self.shoot_sound = rpg_shoot_sound
+        self.reload_sound = rpg_reload_sound
+        self.magazine_size = 1
+        self.magazines = magazines
+        self.ammo = self.magazine_size
+        self.reload_time = 3
+    def shoot(self, shooter):
+        if self.cooldown > 0:
+            return
+        if self.ammo <= 0:
+            self.cooldown = 0.3
+            if empty_ammo_sound:
+                empty_ammo_sound.play()
+            return
+        else:
+            if rpg_shoot_sound:
+                rpg_shoot_sound.play()
+            Rocket(shooter.x, shooter.y, shooter.rotation, shooter=shooter)
+            self.cooldown = self.rate_of_fire
+            shooter.recoil += 20
+            self.ammo -= 1
+
+class Rocket:
+    def __init__(self, x, y, angle, target=None, shooter=None):
+        self.speed = 15
+        self.x = x
+        self.y = y
+        self.target = target
+        self.dx, self.dy = circularize(angle, self.speed)
+        self.angle = angle
+        self.x -= self.dx
+        self.y -= self.dy
+        self.shooter = shooter
+        self.surf = pygame.Surface((100, 20), pygame.SRCALPHA)
+        pygame.draw.polygon(self.surf, (74, 74, 74), [(0, 0), (20, 5), (70, 5), (70, 15), (20, 15), (0, 20)])
+        pygame.draw.polygon(self.surf, (255, 0, 0), [(70, 5), (100, 10), (70, 15)])
+        self.surf = pygame.transform.scale(self.surf, (75, 15))
+        self.rotated = pygame.transform.rotate(self.surf, -self.angle)
+        self.rect = self.rotated.get_rect(center=(self.x, self.y))
+        entities_set.add(self)
+    def update(self):
+        Particle(self.x, self.y, colour=random.choice(((223, 230, 30), (219, 180, 24), (212, 56, 13))),
+                 size=10, dx=random.randint(-1, 1), dy=random.randint(-1, 1), sizechange=1, opacity=200, opacitychange=-10)
+        self.x += self.dx
+        self.y += self.dy
+        self.rect = self.rotated.get_rect(center=(self.x + cam[0], self.y + cam[1]))
+        if self.target:
+            self.angle = get_degrees(self.target.x - self.x, self.target.y - self.y)
+            self.dx, self.dy = circularize(self.angle, self.speed)
+            self.rotated = pygame.transform.rotate(self.surf, self.angle)
+        head_x = self.x + self.dx * 2
+        head_y = self.y + self.dy * 2
+        int_x = int(head_x // TILE_SIZE)
+        int_y = int(head_y // TILE_SIZE)
+        if not (0 <= int_x < WORLD_CELLS_X and 0 <= int_y < WORLD_CELLS_Y):
+            entities_set.remove(self)
+            return
+        cell_block = get_block(int_x, int_y)
+        pygame.draw.circle(screen, (255, 0, 0), (int_x*50, int_y*50), 5)
+        if cell_block and cell_block.collideable:
+            result = cell_block.rect.collidepoint(head_x, head_y)
+            if result:
+                Explosion(self.x, self.y, precise=True)
+                entities_set.remove(self)
+                return
+        for e in get_entities(int_x, int_y)[:]:
+            if e.check_collision_point(head_x, head_y):
+                Explosion(self.x, self.y, precise=True)
+                entities_set.remove(self)
+                e.hp -= 1000
+                if e.hp <= 0:
+                    kill_effect()
+                return
+    def draw(self):
+        screen.blit(self.rotated, self.rect)
+
+# -------------------- Entities --------------------
+class Entity:
+    def __init__(self, x, y, colour=(255, 255, 255), name=None):
+        self.x = x*50
+        self.y = y*50
+        self.colour = colour
+        self.hp = 100
+        self.max_hp = 100
+        self.looking_towards = [0, 0]
+        self.start_speed = 1.5
+        self.speed = 1.5
+        self.size = 15
+        self.range = 40
+        self.weapon = None
+        self.name = name
+        self.chat = []
+        self.goal = None
+        self.goals = []
+        self.cur_goal_index = 0
+        self.goals_loop = False
+        self.current_cells = []
+        self.recoil = 0
+        self._running = False
+        self._crouching = False
+        self.armour = 0
+        self.follow_player = False
+        self.aggresive = False
+        self.pistol = None
+        self.rifle = None
+        self.rotation = 0
+        self.vehicle = None
+        self.money = 0
+        self.collideable = True
+        self.punch = Punch()
+        #self.fatigue = 0
+
+        entities_set.add(self)
+        self.current_cells = self.get_overlapped_cells()
+        for cx, cy in self.current_cells:
+            add_entity(cx, cy, self)
+
+    @property
+    def running(self):
+        return self._running
+    @property
+    def crouching(self):
+        return self._crouching
+    @running.setter
+    def running(self, value):
+        self._running = bool(value)
+        if self._running:
+            self._crouching = False
+            self.speed = self.start_speed * 1.7
+        else:
+            if not self._crouching:
+                self.speed = self.start_speed
+    @crouching.setter
+    def crouching(self, value):
+        self._crouching = bool(value)
+        if self._crouching:
+            self._running = False
+            self.speed = self.start_speed * 0.7
+        else:
+            if not self._running:
+                self.speed = self.start_speed
+
+    def get_overlapped_cells(self):
+        min_cx = int((self.x - self.size) // TILE_SIZE)
+        max_cx = int((self.x + self.size) // TILE_SIZE)
+        min_cy = int((self.y - self.size) // TILE_SIZE)
+        max_cy = int((self.y + self.size) // TILE_SIZE)
+        cells = []
+        for cx in range(min_cx, max_cx + 1):
+            for cy in range(min_cy, max_cy + 1):
+                if 0 <= cx < WORLD_CELLS_X and 0 <= cy < WORLD_CELLS_Y:
+                    cells.append((cx, cy))
+        return cells
+
+    def complete_goal(self):
+        if self.goals:
+            if self.goals_loop:
+                self.cur_goal_index += 1
+                if self.cur_goal_index >= len(self.goals):
+                    self.goal = self.goals[0]
+                    self.cur_goal_index = 0
+                else:
+                    self.goal = self.goals[self.cur_goal_index]
+            else:
+                if len(self.goals) > 1:
+                    self.goals = self.goals[1:]
+                    self.goal = self.goals[0]
+                else:
+                    self.goals = []
+                    self.goal = None
+        else:
+            self.goal = None
+
+    def ai_update(self):
+        if not self.goal and self.goals:
+            self.goal = self.goals[self.cur_goal_index]
+        if self.follow_player:
+            self.looking_towards = Player.x, Player.y
+            dist = math.hypot(Player.x - self.x, Player.y - self.y)
+            if dist < 250:
+                self.goal = None
+            else:
+                self.goal = (Player.x, Player.y)
+        if self.goal:
+            self.looking_towards = (self.goal[0]*50, self.goal[1]*50)
+            dx = self.goal[0]*50 - self.x
+            dy = self.goal[1]*50 - self.y
+            dist = math.hypot(dx, dy)
+            if dist > 20:
+                dx /= dist
+                dy /= dist
+                move_x = dx * self.speed
+                move_y = dy * self.speed
+                if not self.try_move(move_x, move_y):
+                    if not self.try_move(move_x, 0):
+                        self.try_move(0, move_y)
+            else:
+                self.complete_goal()
+        raycast1 = raycast((self.x, self.y), self.rotation, self)
+        if self.aggresive and raycast1 and raycast1[0] is self.aggresive_to:
+            # so only shoot if the bullet will hit its target
+            self.shoot()
+
+    def update(self):
+        self.ai_update()
+        #if self.fatigue > 0:
+        #    self.fatigue -= 1
+        block = get_block(int(self.x//50), int(self.y//50))
+        if block and block.collideable:  
+            if self.check_collision_rect(block.rect):
+                unstuck(self)
+        if block and hasattr(block, "on_standing"):
+            block.on_standing(self)
+        #global debug_text
+        #debug_text += f"{block.__dict__ if block else None}"
+        if hasattr(block, "on_standing"):
+            block.on_standing(self)
+        if self.recoil > 20:
+            self.recoil = 20
+        if self.recoil > 0:
+            self.recoil -= 0.2
+        if self.recoil < 0:
+            self.recoil = 0
+        if self.hp <= 0:
+            self.remove()
+            if self is Player and Player.mission:
+                Player.mission.fail()
+        if self.goal:
+            dx = self.goal[0] - self.x
+            dy = self.goal[1] - self.y
+            dist = math.hypot(dx, dy)
+        for block_coords in self.current_cells:
+            bx, by = block_coords
+            map_block = get_block(bx, by)
+            if map_block and map_block.collideable and circle_rect_collision(self.x, self.y, self.size, map_block.rect):
+                center_x, center_y = map_block.rect.center
+                dx = self.x - center_x
+                dy = self.y - center_y
+                self.x += dx * 0.01
+                self.y += dy * 0.01
+        a = get_block(int(self.x // TILE_SIZE), int(self.y // TILE_SIZE), return_dict=True)
+        if isinstance(a, Pickup):
+            a.on_pickup(self)
+        elif isinstance(a, dict):
+            a = a["pickup"]
+            a.on_pickup(self)
+
+    def say(self, text):
+        if self is not Player:
+            random.choice(talking_sounds).play()
+        if text:
+            text = str(text)
+            if text[0] == "/":
+                match text:
+                    case "/hesoyam":
+                        Player.hp = 100
+                        Player.armour = 100
+                        Player.money += 250000
+                        return
+                    case "/iliketorun":
+                        Player.start_speed = 5
+                        Player.speed = 5
+                        return
+                    case "/test":
+                        mission_complete_sound.play()
+                        overlay_colour((227, 237, 28, 100))
+                    case "/mp": #get MousePosition
+                        bx = int((mx - cam[0]) // TILE_SIZE)
+                        by = int((my - cam[1]) // TILE_SIZE)
+                        print(bx, by)
+                    case "/gb":
+                        alert(get_block(px, py, return_dict=True))
+                    case _:
+                        exec(text[1:])
+            else:
+                self.chat.append((text, 5.0))
+                if (abs(self.x - Player.x) < 1200 and
+                abs(self.y - Player.y) < 1000):
+                    chat_messages.append((self.name, text))
+
+    def get_hit_rect(self):
+        return pygame.Rect(self.x - self.size, self.y - self.size, self.size * 2, self.size * 2)
+    def check_collision_point(self, px, py):
+        if not self.collideable:
+            return False
+        dx = self.x - px
+        dy = self.y - py
+        return dx*dx + dy*dy <= self.size * self.size
+    def check_collision_circle(self, cx, cy, radius):
+        if not self.collideable:
+            return False
+        dx = self.x - cx
+        dy = self.y - cy
+        return dx*dx + dy*dy <= (self.size + radius) * (self.size + radius)
+    def check_collision_rect(self, rect):
+        if not self.collideable:
+            return False
+        return circle_rect_collision(self.x, self.y, self.size, rect)
+
+    def remove(self):
+        if Player.objective and Player.objective.type == "kill" and isinstance(Player.objective.obj, set) and self in Player.objective.obj:
+            Player.objective.obj.remove(self)
+        for cx, cy in self.current_cells:
+            remove_entity(cx, cy, self)
+        if self in entities_set:
+            entities_set.remove(self)
+
+    def shoot(self):
+        if self.weapon:
+            self.weapon.shoot(self)
+        if self is Player:
+            a.aggresive = True
+            a.aggresive_to = Player
+
+    def try_move(self, mx, my):
+        standing_on = get_block(int(self.x//TILE_SIZE), int(self.y//TILE_SIZE))
+        if standing_on and hasattr(standing_on, "on_standing"):
+            standing_on.on_standing(self)
+
+        mx *= self.speed
+        my *= self.speed
+
+        if self.vehicle:
+            self.vehicle.drive(mx, -my)
+            return True
+
+        # normalize diagonal
+        if mx != 0 and my != 0:
+            mx *= 0.7071
+            my *= 0.7071
+
+        # proposed new positions
+        new_x = self.x + mx
+        new_y = self.y + my
+
+        # --- move on X first ---
+        move_x = True
+        min_cx = int((new_x - self.size) // TILE_SIZE)
+        max_cx = int((new_x + self.size) // TILE_SIZE)
+        min_cy = int((self.y - self.size) // TILE_SIZE)
+        max_cy = int((self.y + self.size) // TILE_SIZE)
+
+        for cx in range(min_cx, max_cx + 1):
+            for cy in range(min_cy, max_cy + 1):
+                if not (0 <= cx < WORLD_CELLS_X and 0 <= cy < WORLD_CELLS_Y):
+                    move_x = False
+                    break
+                block = get_block(cx, cy)
+                if block and block.collideable:
+                    if circle_rect_collision(new_x, self.y, self.size, block.rect):
+                        move_x = False
+                        break
+            if not move_x:
+                break
+
+        # --- move on Y ---
+        move_y = True
+        min_cx = int((self.x - self.size) // TILE_SIZE)
+        max_cx = int((self.x + self.size) // TILE_SIZE)
+        min_cy = int((new_y - self.size) // TILE_SIZE)
+        max_cy = int((new_y + self.size) // TILE_SIZE)
+
+        for cx in range(min_cx, max_cx + 1):
+            for cy in range(min_cy, max_cy + 1):
+                if not (0 <= cx < WORLD_CELLS_X and 0 <= cy < WORLD_CELLS_Y):
+                    move_y = False
+                    break
+                block = get_block(cx, cy)
+                if block and block.collideable:
+                    if circle_rect_collision(self.x, new_y, self.size, block.rect):
+                        move_y = False
+                        break
+            if not move_y:
+                break
+
+        # --- check entity collisions ---
+        # X axis
+        if move_x:
+            min_cx = int((new_x - self.size) // TILE_SIZE)
+            max_cx = int((new_x + self.size) // TILE_SIZE)
+            min_cy = int((self.y - self.size) // TILE_SIZE)
+            max_cy = int((self.y + self.size) // TILE_SIZE)
+            for cx in range(min_cx, max_cx + 1):
+                for cy in range(min_cy, max_cy + 1):
+                    for entity in get_entities(cx, cy):
+                        if entity == self:
+                            continue
+                        if entity.check_collision_circle(new_x, self.y, self.size):
+                            move_x = False
+                            break
+                    if not move_x:
+                        break
+                if not move_x:
+                    break
+
+        # Y axis
+        if move_y:
+            min_cx = int((self.x - self.size) // TILE_SIZE)
+            max_cx = int((self.x + self.size) // TILE_SIZE)
+            min_cy = int((new_y - self.size) // TILE_SIZE)
+            max_cy = int((new_y + self.size) // TILE_SIZE)
+            for cx in range(min_cx, max_cx + 1):
+                for cy in range(min_cy, max_cy + 1):
+                    for entity in get_entities(cx, cy):
+                        if entity == self:
+                            continue
+                        if entity.check_collision_circle(self.x, new_y, self.size):
+                            move_y = False
+                            break
+                    if not move_y:
+                        break
+                if not move_y:
+                    break
+
+        # --- apply movement ---
+        old_cells = self.current_cells[:]
+        if move_x:
+            self.x = new_x
+        if move_y:
+            self.y = new_y
+
+        new_cells = self.get_overlapped_cells()
+        for cx, cy in old_cells:
+            if (cx, cy) not in new_cells:
+                remove_entity(cx, cy, self)
+        for cx, cy in new_cells:
+            if (cx, cy) not in old_cells:
+                add_entity(cx, cy, self)
+        self.current_cells = new_cells
+
+        # --- recoil logic ---
+        if self.crouching:
+            self.recoil += 0.1
+        elif self.running:
+            self.recoil += 0.3
+        else:
+            self.recoil += 0.2
+
+        return move_x or move_y
+        
+    def draw(self):
+        try:
+            if self.looking_towards:
+                degrees = get_degrees(self.looking_towards[0] - self.x, self.looking_towards[1] - self.y)
+                lx, ly = circularize(degrees, self.range)
+                pygame.draw.line(opacity_50, (0, 255, 0),
+                                 (self.x + cam[0], self.y + cam[1]),
+                                 (self.x + cam[0] + lx, self.y + cam[1] + ly), 5)
+            self.rotation = degrees
+            if not isinstance(self, Vehicle) and not self.vehicle: # so if in vehicle dont draw the circle
+                pygame.draw.circle(screen, self.colour, (int(self.x + cam[0]), int(self.y + cam[1])), self.size)
+            if self.chat:
+                for i in range(len(self.chat) - 1, -1, -1):
+                    msg, time_left = self.chat[i]
+                    time_left -= dt
+                    if time_left <= 0:
+                        del self.chat[i]
+                        continue
+                    self.chat[i] = (msg, time_left)
+                    text = FONT.render(msg, True, (255, 255, 255))
+                    rect = text.get_rect()
+                    opacity_rect = pygame.Surface((rect.width + 4, rect.height + 4), pygame.SRCALPHA)
+                    opacity_rect.fill((0, 0, 0, 128))
+                    offset = 60 if self.name else 40
+                    rect.center = (int(self.x + cam[0]), int(self.y - offset + cam[1] - (len(self.chat) - i - 1) * 30))
+                    screen.blit(opacity_rect, (rect.x - 2, rect.y - 2))
+                    screen.blit(text, rect)
+            if self.name:
+                name_surf = FONT.render(self.name, 1, (255, 255, 255))
+                rect = name_surf.get_rect()
+                rect.midtop = (int(self.x + cam[0]), int(self.y - 40 + cam[1]))
+                screen.blit(name_surf, rect)
+        except pygame.error:
+            pass
+    def __getitem__(self, index):
+        if index == 0:
+            return self.x
+        elif index == 1:
+            return self.y
+        else:
+            raise IndexError
+
+def get_x_flipped(points):
+    flipped = []
+    for point in points:
+        x, y = point
+        x = 100-x
+        flipped.append((x, y))
+    return flipped
+
+polygons = [(50, 0), (38, 5), (19, 4), (11, 12), (0, 75), (0, 174), (15, 199), (50, 200)]
+polygons.extend(get_x_flipped(polygons))
+
+def unstuck(entity):
+    return
+    for x in range(0, 20, 2):
+        for y in range(0, 20, 2):
+            if entity.try_move(x, y):
+                return
+
+# -------------------- Vehicle --------------------
+DRIVE_SENSETIVITY = 0.2
+class Vehicle(Entity):
+    def __init__(self, grid_x, grid_y, angle=90, colour=None, type=None):
+        world_x = grid_x
+        world_y = grid_y
+        super().__init__(world_x, world_y, colour)
+        self.hp = 1000
+        self.max_hp = 1000
+        vehicles.add(self)
+        self.angle = angle
+        self.acceleration = 0
+        self.speed = 0
+        self.speed_modifier = 0.5
+        self.start_speed_modifier = self.speed_modifier
+        self.max_speed = 20
+        self.friction = 0.9
+        self.colour = colour if colour else (random.randint(10, 200), random.randint(10, 200), random.randint(10, 200))
+        self.size = 50
+        self.driver = None
+        self.surf = pygame.Surface((100, 200), pygame.SRCALPHA)
+        self.type = type
+
+        if type == "police":
+            self.siren_on = False
+            self.until_migalka_switch = 25
+            self.migalka_is_blue = True
+        if not type:
+            pygame.draw.polygon(self.surf, self.colour, polygons)
+            pygame.draw.polygon(self.surf, self.colour, [(83, 5), (50, 0), (18, 5)])
+            glas_colour = (81, 166, 232)
+            pygame.draw.polygon(self.surf, glas_colour, [(50, 70), (10, 70), (20, 53), (50, 48), (100-20, 53), (100-10, 70)])
+            pygame.draw.polygon(self.surf, glas_colour, [(15, 160), (10, 150), (90, 150), (85, 160)])
+
+            self.rotated = pygame.transform.rotate(self.surf, -self.angle)
+            self.rect = self.rotated.get_rect(center=(self.x, self.y))
+        if type == "police":
+            pygame.draw.polygon(self.surf, (0, 0, 0), polygons)
+            pygame.draw.polygon(self.surf, (0, 0, 0), [(83, 5), (50, 0), (18, 5)])
+            pygame.draw.rect(self.surf, (220, 220, 220), (2, 65, 100-4, 90))
+            pygame.draw.rect(self.surf, (0, 0, 255), (60, 90+10, 35, 10))
+            pygame.draw.rect(self.surf, (255, 255, 255), (5+35, 90+10, 20, 10))
+            pygame.draw.rect(self.surf, (255, 0, 0), (5, 90+10, 35, 10))
+            glas_colour = (81, 166, 232)
+            pygame.draw.polygon(self.surf, glas_colour, [(50, 70), (10, 70), (20, 53), (50, 48), (100-20, 53), (100-10, 70)])
+            pygame.draw.polygon(self.surf, glas_colour, [(15, 160), (10, 150), (90, 150), (85, 160)])
+            shadow = BIG_FONT.render("POLICE", True, (0, 0, 0))
+            shadow_rect = shadow.get_rect(center=(50, 125))
+            self.surf.blit(shadow, shadow_rect)
+            self.rotated = pygame.transform.rotate(self.surf, -self.angle)
+            self.rect = self.rotated.get_rect(center=(self.x, self.y))
+        self.current_cells = self.get_overlapped_cells()
+        for cx, cy in self.current_cells:
+            add_entity(cx, cy, self)
+
+    def enter(self, entity):
+        if self.driver is None:
+            car_door_open_sound.play()
+            self.driver = entity
+            entity.vehicle = self
+            entity.x = self.x
+            entity.y = self.y
+    def honk(self):
+        if self.type == "police":
+            if self.siren_on:
+                siren_ch.stop()
+            else:
+                if not siren_ch.get_busy():
+                    siren_ch.play(siren_sound, loops=-1)
+            self.siren_on = not self.siren_on
+            return
+        honk_sound.play()
+
+
+    def exit(self):
+        if self.driver:
+            car_door_close_sound.play()
+            self.driver.x -= 50
+            self.driver.y -= 50
+            self.driver.vehicle = None
+            self.driver = None
+
+    def drive(self, dx, dy):
+        self.acceleration += -dy * DRIVE_SENSETIVITY
+        self.angle -= dx * DRIVE_SENSETIVITY * min(abs(self.speed), 3) * (1 if self.speed >= 0 else -1)
+    def try_move(self, dx, dy):
+        self.speed_modifier = self.start_speed_modifier
+        standing_on = get_block(int(self.x//TILE_SIZE), int(self.y//TILE_SIZE))
+        if standing_on and hasattr(standing_on, "on_standing"):
+            standing_on.on_standing(self)
+        new_x = self.x + dx * self.speed_modifier
+        new_y = self.y + dy * self.speed_modifier
+        int_x = int(new_x // TILE_SIZE)
+        int_y = int(new_y // TILE_SIZE)
+        for x in range(-2, 2):
+            for y in range(-2, 2):
+                block = get_block(int_x+x, int_y+y)
+                if block and block.collideable and circle_rect_collision(self.x, self.y, self.size, block.rect):
+                    return False
+        old_cells = self.current_cells[:]
+        self.x = new_x
+        self.y = new_y
+        new_cells = self.get_overlapped_cells()
+
+        for cx, cy in old_cells:
+            if (cx, cy) not in new_cells:
+                remove_entity(cx, cy, self)
+        for cx, cy in new_cells:
+            if (cx, cy) not in old_cells:
+                add_entity(cx, cy, self)
+        self.current_cells = new_cells
+
+        for entity in get_entities(int(new_x // TILE_SIZE), int(new_y // TILE_SIZE)):
+            if entity in (self, self.driver):
+                continue
+            if entity.check_collision_circle(new_x, new_y, self.size):
+                entity.hp -= abs(self.speed) # бо якшо без абсолют при задьому ході буде прибавлятися хп
+                dx, dy = (entity.x-self.x)*0.2, (entity.y-self.y)*0.2
+                entity.try_move(dx, dy)
+                self.speed = 0
+                self.try_move(-dx*0.5, -dy*0.5)
+                self.acceleration = 0
+                return False
+
+        self.x = new_x
+        self.y = new_y
+        if self.driver:
+            self.driver.x = self.x
+            self.driver.y = self.y
+        return True
+    def update(self):
+        if self.driver is Player:
+            if self.speed == 0:
+                if driving_ch.get_busy():
+                    driving_ch.stop()
+                    engine_ch.play(car_engine_sound)
+                    return
+                if not driving_ch.get_busy():
+                    if not engine_ch.get_busy():
+                        engine_ch.play(car_engine_sound)
+
+            else:
+                if not driving_ch.get_busy():
+                    driving_ch.play(car_driving_sound)
+                if engine_ch.get_busy():
+                    engine_ch.stop()
+
+        
+        if self.type == "police":
+            if self.siren_on:
+                self.until_migalka_switch -= 1
+                if self.until_migalka_switch <= 0:
+                    self.until_migalka_switch = 25
+                    self.migalka_is_blue = not self.migalka_is_blue
+
+        self.speed += self.acceleration
+        self.speed = max(-self.max_speed, min(self.speed, self.max_speed))
+        self.speed *= self.friction
+        if abs(self.speed) < 0.05:
+            self.speed = 0
+        if self.speed != 0:
+            move_dx, move_dy = circularize(self.angle + 90, self.speed)
+            self.try_move(move_dx, move_dy)
+        self.rotated = pygame.transform.rotate(self.surf, -self.angle)
+        self.rect = self.rotated.get_rect(center=(self.x, self.y))
+        if self.hp < 200:
+            if random.randint(0, 5) == 1:
+                Particle(self.x+random.randint(-5, 5), self.y+random.randint(-5, 5), (30, 30, 30), random.randint(10, 40), opacity=200)
+        if self.hp <= 0:
+            self.remove()
+            Explosion(self.x, self.y, precise=True)
+        self.acceleration = 0
+        for block_coords in self.current_cells:
+            bx, by = block_coords
+            map_block = get_block(bx, by)
+            if map_block and map_block.collideable and circle_rect_collision(self.x, self.y, self.size, map_block.rect):
+                center_x, center_y = map_block.rect.center
+                dx = self.x - center_x
+                dy = self.y - center_y
+                self.x += dx * 0.01
+                self.y += dy * 0.01
+    def remove(self):
+        Explosion(self.x, self.y, precise=True)
+        self.exit()
+        if self.type == "police":
+            siren_ch.stop()
+        for cx, cy in self.current_cells:
+            remove_entity(cx, cy, self)
+        if self in vehicles:
+            vehicles.remove(self)
+        if self in entities_set:
+            entities_set.remove(self)
+        try:
+            del self
+        except Exception:
+            pass
+    def draw(self):
+        screen_x = self.x + cam[0]
+        screen_y = self.y + cam[1]
+        # шоб ми поворачували з якорем ззаду машини а не посередині
+        self.rect = self.rotated.get_rect(center=(screen_x, screen_y))
+        screen.blit(self.rotated, self.rect)
+        if self.type == "police" and self.siren_on:
+            col = (0, 0, 255) if self.migalka_is_blue else (255, 0, 0)
+            ang = self.angle if self.migalka_is_blue else self.angle+180
+            dx, dy = circularize(ang, 20)
+            pygame.draw.circle(additional_surf, col, (self.x+cam[0]+dx, self.y+cam[1]+dy), 50)
+            pygame.draw.circle(additional_surf2, col, (self.x+cam[0]+dx, self.y+cam[1]+dy), 250)
+
+# -------------------- Particles & explosion --------------------
+particles_surf = pygame.Surface((1920, 1080), pygame.SRCALPHA)
+class Particle:
+    def __init__(self, x, y, colour=(255,255,255), size=10, dx=1, dy=1, sizechange=1, opacity=200, opacitychange=-1):
+        self.rect = pygame.Rect(x, y, size, size)
+        self.opacity = opacity
+        self.colour = colour
+        self.dx = dx
+        self.dy = dy
+        self.sizechange = 0.2
+        self.opacitychange = opacitychange
+        particles.add(self)
+    def draw(self):
+        if abs(self.rect.x - Player.x) > 2000 or abs(self.rect.y - Player.y) > 2000:
+            if self in particles:
+                particles.remove(self)
+            return
+        self.rect.x += self.dx
+        self.rect.y += self.dy
+        self.rect.width += self.sizechange
+        self.rect.height += self.sizechange
+        self.opacity += self.opacitychange
+        try:
+            if self.rect.x + cam[0] < -300 or self.rect.x + cam[0] > 2200:
+                return
+            if self.rect.y + cam[1] < -300 or self.rect.y + cam[1] > 1500:
+                return
+            pygame.draw.rect(particles_surf, (*self.colour, int(self.opacity)), (self.rect.x + cam[0], self.rect.y + cam[1], self.rect.width, self.rect.height))
+        except ValueError:
+            if self in particles:
+                particles.remove(self)
+
+
+def Explosion(x, y, destructive=False, damaging=True, precise=False):
+    explosion_sound.play()
+    grid_x = int(x // TILE_SIZE)
+    grid_y = int(y // TILE_SIZE)
+    if destructive:
+        for neib in ((0, 1), (1, 0), (-1, 0), (0, -1)):
+            nx = grid_x + neib[0]
+            ny = grid_y + neib[1]
+            if 0 <= nx < WORLD_CELLS_X and 0 <= ny < WORLD_CELLS_Y:
+                set_block(nx, ny, None)
+    if damaging:
+        for dx in range(-1, 2):      # -1, 0, +1
+            for dy in range(-1, 2):  # -1, 0, +1
+                nx = grid_x + dx
+                ny = grid_y + dy
+                
+                if not (0 <= nx < WORLD_CELLS_X and 0 <= ny < WORLD_CELLS_Y):
+                    continue
+                    
+                for entity in get_entities(nx, ny):
+                    if entity is None or not hasattr(entity, 'hp'):
+                        continue
+                        
+                    if entity is Player:
+                        entity.hp -= 50          # гравцю менше шкоди
+                    else:
+                        entity.hp -= 100         # всім іншим повна
+    if not precise:
+        x, y = grid_x * TILE_SIZE, grid_y * TILE_SIZE
+    for i in [0, 1]: # шоб бипо побільше партіклів
+        Particle(x-15, y-15, (242, 245, 66), 50, dx=+random.randint(-2, 2), dy=+random.randint(-2, 2), sizechange=1, opacitychange=-2)
+        Particle(x-15, y-15, (242, 245, 66), 50, dx=+random.randint(-2, 2), dy=+random.randint(-2, 2), sizechange=1, opacitychange=-2)
+        Particle(x-15, y-15, (242, 245, 66), 50, dx=+random.randint(-2, 2), dy=+random.randint(-2, 2), sizechange=1, opacitychange=-2)
+
+        Particle(x-15+random.randint(-20, 20), y-15+random.randint(-20, 20), (212, 156, 28), 30, dx=random.randint(-2, 2), dy=random.randint(-2, 2), sizechange=0, opacitychange=-1)
+        Particle(x-15+random.randint(-20, 20), y-15+random.randint(-20, 20), (212, 156, 28), 30, dx=random.randint(-2, 2), dy=random.randint(-2, 2), sizechange=0, opacitychange=-1)
+        Particle(x-15+random.randint(-20, 20), y-15+random.randint(-20, 20), (212, 156, 28), 30, dx=random.randint(-2, 2), dy=random.randint(-2, 2), sizechange=0, opacitychange=-1)
+        Particle(x-15+random.randint(-20, 20), y-15+random.randint(-20, 20), (212, 156, 28), 30, dx=random.randint(-2, 2), dy=random.randint(-2, 2), sizechange=0, opacitychange=-1)
+
+        Particle(x-15+random.randint(-20, 20), y-15+random.randint(-20, 20), (219, 89, 37), 20, dx=random.randint(-3, 3), dy=random.randint(-3, 3), sizechange=0, opacitychange=-1)
+        Particle(x-15+random.randint(-20, 20), y-15+random.randint(-20, 20), (219, 89, 37), 20, dx=random.randint(-3, 3), dy=random.randint(-3, 3), sizechange=0, opacitychange=-1)
+        Particle(x-15+random.randint(-20, 20), y-15+random.randint(-20, 20), (219, 89, 37), 20, dx=random.randint(-3, 3), dy=random.randint(-3, 3), sizechange=0, opacitychange=-1)
+
+
+# -------------------- Raycasting & helpers --------------------
+
+def get_degrees(dx, dy):
+    return math.degrees(math.atan2(dy, dx))
+
+def circularize(degrees, radius):
+    radians = math.radians(degrees)
+    return math.cos(radians) * radius, math.sin(radians) * radius
+
+def circle_rect_collision(circle_x, circle_y, radius, rect):
+    closest_x = max(rect.left, min(circle_x, rect.right))
+    closest_y = max(rect.top, min(circle_y, rect.bottom))
+    dx = circle_x - closest_x
+    dy = circle_y - closest_y
+    return dx * dx + dy * dy <= radius * radius
+
+def _line_circle_intersection(px, py, dx, dy, cx, cy, r):
+    fx = px - cx
+    fy = py - cy
+    a = dx*dx + dy*dy
+    b = 2 * (dx*fx + dy*fy)
+    c = fx*fx + fy*fy - r*r
+    disc = b*b - 4*a*c
+    if disc < 0:
+        return None
+    disc_s = math.sqrt(disc)
+    t1 = (-b - disc_s) / (2*a)
+    t2 = (-b + disc_s) / (2*a)
+    t = None
+    if t1 >= 0:
+        t = t1
+    elif t2 >= 0:
+        t = t2
+    return t
+
+def raycast(start, angle, shooter=None, max_dist=2000):
+    cell_size = TILE_SIZE
+    dx, dy = circularize(angle, 1)
+    x0, y0 = start
+    gx = int(x0 // cell_size)
+    gy = int(y0 // cell_size)
+    step_x = 1 if dx > 0 else -1
+    step_y = 1 if dy > 0 else -1
+    if dx != 0:
+        next_vert = ((gx + (1 if step_x > 0 else 0)) * cell_size - x0) / dx
+        delta_dist_x = cell_size / abs(dx)
+    else:
+        next_vert = float('inf')
+        delta_dist_x = float('inf')
+    if dy != 0:
+        next_hor = ((gy + (1 if step_y > 0 else 0)) * cell_size - y0) / dy
+        delta_dist_y = cell_size / abs(dy)
+    else:
+        next_hor = float('inf')
+        delta_dist_y = float('inf')
+    dist = 0.0
+    while dist < max_dist:
+        next_step = min(next_vert, next_hor)
+        if 0 <= gx < WORLD_CELLS_X and 0 <= gy < WORLD_CELLS_Y:
+            for e in get_entities(gx, gy)[:]:
+                if e is shooter:
+                    continue
+                t = _line_circle_intersection(x0, y0, dx, dy, e.x, e.y, e.size)
+                if t is not None and dist - 1e-6 <= t <= next_step + 1e-6 and t <= max_dist:
+                    # e.recoil += 0.7 # типу подавлення: коли у тебе стріляють мінус точність, але я хз мб лишнє
+                    return e, t
+            cell_block = get_block(gx, gy)
+            if cell_block and cell_block.collideable:
+                if not (isinstance(cell_block, Door) and cell_block.open):
+                    seg_end_x = x0 + dx * next_step
+                    seg_end_y = y0 + dy * next_step
+                    try:
+                        clipped = cell_block.rect.clipline((int(x0), int(y0)), (int(seg_end_x), int(seg_end_y)))
+                    except Exception:
+                        clipped = ()
+                    if clipped:
+                        ix, iy = clipped[0]
+                        hit_dist = math.hypot(ix - x0, iy - y0)
+                        return cell_block, hit_dist
+        if next_vert < next_hor:
+            dist = next_vert
+            next_vert += delta_dist_x
+            gx += step_x
+        else:
+            dist = next_hor
+            next_hor += delta_dist_y
+            gy += step_y
+        if not (0 <= gx < WORLD_CELLS_X and 0 <= gy < WORLD_CELLS_Y):
+            return None
+    return None
+
+Paused = False
+
+last_game_frame = pygame.Surface((1920, 1080))
+green_overlay = pygame.Surface((1920, 1080), pygame.SRCALPHA)
+green_overlay.fill((20, 133, 50))
+green_overlay.set_alpha(100)
+
+
+
+scale = 1
+
+buttons = []
+
+def Toggle_Pause():
+    return
+
+class Button:
+    def __init__(self, pos, text, colour=(0, 0, 0), on_press=lambda: None, scale=1):
+        self.text = BIG_FONT.render(text, 1, (255, 255, 255), colour)
+        self.rect = self.text.get_rect(topleft=pos)
+        self.on_press = on_press
+        self.rect.width += 10
+        self.rect.height += 10
+        self.rect.x -= 5
+        self.rect.y -= 5
+        self.surf = pygame.Surface((self.rect.width, self.rect.height))
+        self.surf.fill(colour)
+        self.surf.blit(self.text, (5, 5))
+        if scale != 1:
+            w = int(self.surf.get_width() * scale)
+            h = int(self.surf.get_height() * scale)
+            self.surf = pygame.transform.scale(self.surf, (w, h))
+            self.rect.width = w
+            self.rect.height = h
+        buttons.append(self)
+    def draw(self):
+        screen.blit(self.surf, self.rect)
+
+cur_menu = "map"
+
+def switch_cur_menu(menu):
+    global cur_menu
+    cur_menu = menu
+
+def init_pause_btns():
+    if len(buttons) == 0:
+        Button((80, 130), "Вернуться", on_press=Toggle_Pause)
+        Button((235, 130), "Карта", on_press=lambda: switch_cur_menu("map"))
+        Button((330, 130), "Настройки", on_press=lambda: switch_cur_menu("settings"))
+        Button((490, 130), "Сводка", on_press=lambda: switch_cur_menu("briefing"))
+        Button((1700, 130), "Выйти", on_press=lambda: pygame.quit() or exit())
+
+pause_map_obj_surf = pygame.Surface((2000, 2000), pygame.SRCALPHA)
+
+def Toggle_Pause():
+    global Paused, cur_menu
+    cur_menu = "map"
+    if not Paused:
+
+
+        siren_ch.stop()
+        engine_ch.stop()
+        driving_ch.stop()
+        scale = 1
+        x_offset, y_offset = (-150, 0)
+        Paused = True
+        dx, dy = (0, 0)
+        last_game_frame.blit(screen)
+        pygame.mouse.set_visible(True)
+        w, h = minimap_surf.get_size()
+        scaled = pygame.transform.scale(minimap_surf, (w*scale, h*scale))
+        scaled_map_obj = pygame.transform.scale(pause_map_obj_surf, (w*scale, h*scale))
+        mx, my = (0, 0)
+        last_frame_scale = 1
+
+        init_pause_btns()
+        cur_btn = buttons[1]
+
+        pause_map_obj_surf.fill((0, 0, 0, 0))
+        for obj in map_objs:
+            obj.draw_for_pause_map(pause_map_obj_surf, scale)
+        woosh_sound.play()
+        map_rect = pygame.Rect(50, 200, WIDTH-100, HEIGHT-250)
+        while Paused:
+            screen.blit(last_game_frame)
+            screen.blit(green_overlay)
+
+            pygame.draw.rect(screen, (255, 255, 255), (cur_btn.rect.x-5, cur_btn.rect.y-5, cur_btn.rect.width+10, cur_btn.rect.height+10))
+            if cur_menu == "map":
+                # ----------------- Масштабування -----------------
+                if scale != last_frame_scale:
+                    
+
+                                    
+                    # відносна позиція курсора відносно карти
+                    rel_x = (mx - map_rect.x + x_offset) / last_frame_scale
+                    rel_y = (my - map_rect.y + y_offset) / last_frame_scale
+
+                    # масштабування
+                    scaled = pygame.transform.scale(minimap_surf, (w * scale, h * scale))
+                    scaled_map_obj = pygame.transform.scale(scaled_map_obj, (w * scale, h * scale))
+
+                    # нові offset, щоб точка під курсором залишалась на місці
+                    x_offset = rel_x * scale - (mx - map_rect.x)
+                    y_offset = rel_y * scale - (my - map_rect.y)
+
+                    # оновлюємо попередній масштаб
+                    last_frame_scale = scale
+
+
+                    scaled = pygame.transform.scale(minimap_surf, (w*scale, h*scale))
+                    scaled_map_obj = pygame.transform.scale(scaled_map_obj, (w*scale, h*scale))
+                    ds = scale - last_frame_scale
+                    last_frame_scale = scale
+                    pause_map_obj_surf.fill((0, 0, 0, 0))
+
+                    for obj in map_objs:
+                        obj.draw_for_pause_map(pause_map_obj_surf, scale)
+
+                # ----------------- Відображення мапи -----------------
+                screen.blit(scaled, (map_rect.x, map_rect.y), (x_offset, y_offset, map_rect.width, map_rect.height))
+                screen.blit(scaled_map_obj, (map_rect.x, map_rect.y), (x_offset, y_offset, map_rect.width, map_rect.height))
+                pygame.draw.rect(screen, (0, 0, 0), map_rect, 5)
+
+                # іконки на мапі
+                screen.blit(pause_map_obj_surf, (-x_offset, -y_offset))
+
+                # ----------------- Обчислення кута гравця -----------------
+                angle = Player.rotation if not Player.vehicle else Player.vehicle.angle - 90
+                # circularize повертає координати відносно (0,0)
+                a = circularize(angle, 10)
+                b = circularize(angle-120, 5)
+                c = circularize(angle+120, 5)
+
+                # ----------------- Позиція на мапі -----------------
+                # позиція гравця на скейлі мінімапи
+                px = 50 + (Player.x * 0.04 * scale) - x_offset
+                py = 200 + (Player.y * 0.04 * scale) - y_offset
+
+                point_a = (a[0] + px, a[1] + py)
+                point_b = (b[0] + px, b[1] + py)
+                point_c = (c[0] + px, c[1] + py)
+
+                # ----------------- Малюємо трикутник гравця -----------------
+                pygame.draw.polygon(screen, (100, 200, 100), (point_a, point_b, point_c))
+
+            if cur_menu == "briefing":
+                if not Player.onMission:
+                    text = "Вы не на задании"
+                else:
+                    text = f"{Player.objective}"
+                screen.blit(BIG_FONT.render(text, 1, (255, 255, 255)), (150, 200))
+                
+            for btn in buttons:
+                btn.draw()
+
+
+            for event in pygame.event.get():
+                if event.type == pygame.QUIT:
+                    on_quit()
+                    pygame.quit()
+                    exit()
+                if event.type == pygame.KEYDOWN:
+                    if event.key == pygame.K_ESCAPE:
+                        Toggle_Pause()
+                if event.type == pygame.MOUSEWHEEL:
+                    scale += (event.y)*scale*0.2
+                    scale = max(0.6, min(scale, 5))
+                if event.type == pygame.MOUSEBUTTONDOWN:
+                    if event.button == 1:
+                        for button in buttons:
+                            if button.rect.collidepoint(mx, my):
+                                cur_btn = button
+                                button.on_press()
+                                print(buttons, button)
+                                if button is buttons[0]: # тобто не повертаємось назад, тоді звук буде зайвим
+                                    while pygame.mouse.get_pressed()[0]:
+                                        pygame.event.pump() # чуть чуть чекаємо щоб авто не стріляти зразу
+                                        # це геніально, дякую чату
+                                else:
+                                    btn_click_sound.play()
+                                    
+                                
+            keys = pygame.key.get_pressed()
+            if keys[pygame.K_UP]:
+                y_offset -= 2
+            if keys[pygame.K_DOWN]:
+                y_offset += 2
+            if keys[pygame.K_LEFT]:
+                x_offset -= 2
+            if keys[pygame.K_RIGHT]:
+                x_offset += 2
+            left, middle, right = pygame.mouse.get_pressed()
+            mx, my = pygame.mouse.get_pos()
+            dx, dy = pygame.mouse.get_rel()
+            
+            if middle:
+                x_offset -= dx
+                y_offset -= dy
+                view_w = WIDTH - 100
+                view_h = HEIGHT - 250
+
+                scaled_w = int(w * scale)
+                scaled_h = int(h * scale)
+
+                margin = 1000
+
+                x_offset = max(-margin, min(x_offset, scaled_w - view_w + margin))
+                y_offset = max(-margin*0.5, min(y_offset, scaled_h - view_h + margin*0.5))
+            
+            
+            pygame.display.flip()
+    if Paused:
+        pause_map_obj_surf.fill((0, 0, 0, 0))
+        woosh_sound.play()
+        Paused = False
+        update_minimap() # cause why not
+        pygame.mouse.set_visible(False)
+
+# -------------------- Game state update & input --------------------
+
+def update_game_state():
+    global dt
+    update_player()
+    for entity in entities_set.copy():
+        entity.update()
+        if hasattr(entity, "weapon") and entity.weapon and entity.weapon.cooldown > 0:
+            entity.weapon.cooldown = max(0, entity.weapon.cooldown - dt)
+    for vehicle in list(vehicles):
+        vehicle.update()
+    for obj in todo.copy():
+        task, time = obj
+        if time <= time_now:
+            task()
+            todo.remove(obj)
+
+brush_size = 0
+block_type = "road"
+
+
+def update_player():
+    global chat, chatOpen, mx, my, blocks, crosshair_colour, debug_text, brush_size, block_type
+
+    for event in pygame.event.get():
+        if event.type == pygame.QUIT:
+            list(print(b) for b in placed)
+            list(print(d) for d in placed_doors)
+            on_quit()
+            pygame.quit()
+            exit()
+
+        if event.type == pygame.KEYDOWN:
+
+            # ----------------- Зміна brush_size -----------------
+            if event.key == pygame.K_EQUALS:  # +
+                brush_size += 1
+                alert(f"brush_size: {brush_size+1}")
+            if event.key == pygame.K_MINUS:  # -
+                brush_size = max(0, brush_size - 1)
+                alert(f"brush_size: {brush_size+1}")
+
+            # ----------------- Зміна матеріалу -----------------
+            if event.key == pygame.K_7:
+                block_type = "road"
+                alert(block_type)
+            if event.key == pygame.K_8:
+                block_type = "wall"
+                alert(block_type)
+            if event.key == pygame.K_9:
+                block_type = "grass"
+                alert(block_type)
+            if event.key == pygame.K_0:
+                block_type = "water"
+                alert(block_type)
+            if event.key == pygame.K_5:
+                block_type = "light_road"
+                alert(block_type)
+            if event.key == pygame.K_6:
+                block_type = "door"
+                alert(block_type)
+
+            # ----------------- Chat -----------------
+            if event.key == pygame.K_t:
+                if not chatOpen:
+                    chatOpen = True
+                    pygame.mouse.set_visible(chatOpen)
+                    chat = ""
+            if event.key == pygame.K_SLASH:
+                if not chatOpen:
+                    chatOpen = True
+                    pygame.mouse.set_visible(chatOpen)
+            if event.key == pygame.K_F6:
+                chatOpen = not chatOpen
+                pygame.mouse.set_visible(chatOpen)
+                continue
+            if event.key == pygame.K_ESCAPE:
+                if chatOpen:
+                    chatOpen = False
+                    pygame.mouse.set_visible(False)
+                else:
+                    woosh_sound.play()
+                    Toggle_Pause()
+            if event.key == pygame.K_BACKSPACE and chatOpen:
+                chat = chat[:-1]
+                continue
+            if event.key == pygame.K_RETURN and chatOpen:
+                Player.say(chat)
+                chat = ""
+                chatOpen = False
+                pygame.mouse.set_visible(chatOpen)
+            if chatOpen and len(chat) < 50:
+                chat += event.unicode
+                continue
+
+            # ----------------- Movement -----------------
+            if event.key == pygame.K_LSHIFT:
+                Player.running = True
+            if event.key == pygame.K_r:
+                Player.weapon.reload()
+
+            # ----------------- Interaction -----------------
+            if event.key == pygame.K_e:
+                lx = int(Player.looking_towards[0] // TILE_SIZE)
+                ly = int(Player.looking_towards[1] // TILE_SIZE)
+                if 0 <= lx < WORLD_CELLS_X and 0 <= ly < WORLD_CELLS_Y:
+                    block = get_block(lx, ly)
+                    if block and block.interactable:
+                        bx = block.rect.centerx
+                        by = block.rect.centery
+                        if math.hypot(Player.x - bx, Player.y - by) < 120:
+                            block.interact()
+                            continue
+                x = int(Player.x // TILE_SIZE)
+                y = int(Player.y // TILE_SIZE)
+                neighbors = [
+                    (x-1, y-1), (x, y-1), (x+1, y-1),
+                    (x-1, y),   (x, y),   (x+1, y),
+                    (x-1, y+1), (x, y+1), (x+1, y+1)
+                ]
+                for nx, ny in neighbors:
+                    if 0 <= nx < WORLD_CELLS_X and 0 <= ny < WORLD_CELLS_Y:
+                        block = get_block(nx, ny)
+                        if block and block.interactable:
+                            block.interact()
+                            break
+
+            # ----------------- Vehicle -----------------
+            if event.key == pygame.K_f:
+                if Player.vehicle:
+                    Player.vehicle.exit()
+                else:
+                    int_x = int(Player.x // TILE_SIZE)
+                    int_y = int(Player.y // TILE_SIZE)
+                    for x in (-1, 0, 1):
+                        for y in (-1, 0, 1):
+                            for e in get_entities(int_x, int_y):
+                                if isinstance(e, Vehicle):
+                                    e.enter(Player)
+
+            # ----------------- Weapon -----------------
+            if event.key == pygame.K_1:
+                Player.weapon = Player.rifle if Player.rifle else Player.weapon
+            if event.key == pygame.K_2:
+                Player.weapon = Player.pistol if Player.pistol else Player.weapon
+            if event.key == pygame.K_3:
+                Player.weapon = Player.punch
+            if event.key == pygame.K_4:
+                Player.weapon = Player.RPG if Player.RPG else Player.weapon
+            if event.key == pygame.K_h:
+                try:
+                    Player.vehicle.honk()
+                except:
+                    pass
+
+        if event.type == pygame.KEYUP:
+            if event.key == pygame.K_LSHIFT:
+                Player.running = False
+
+        if event.type == pygame.MOUSEBUTTONDOWN:
+            if event.button == 3:  # ПКМ crouch
+                Player.crouching = not Player.crouching
+
+    # ----------------- Shooting -----------------
+    left, middle, right = pygame.mouse.get_pressed()
+    if left and not chatOpen:
+        if Player.cutscene:
+            if not Player.cutscene.restrict_movement:
+                Player.shoot()
+        else:
+            Player.shoot()
+
+    # ----------------- Painting blocks (ПКМ) -----------------
+    if right:
+        bx = int((mx - cam[0]) // TILE_SIZE)
+        by = int((my - cam[1]) // TILE_SIZE)
+
+        for x in range(-brush_size, brush_size + 1):
+            for y in range(-brush_size, brush_size + 1):
+                tx = bx + x
+                ty = by + y
+
+                if get_block(tx, ty):
+                    continue
+
+                if block_type == "door":
+                    Door(tx, ty)
+                    placed_doors.append(f'Door({tx}, {ty})')
+                elif block_type == "light_road":
+                    Block(tx, ty, type="road", colour=(219, 219, 215))
+                    placed.append(f'Block({tx}, {ty}, type="road", colour=(219,219,215))')
+                else:
+                    Block(tx, ty, type=block_type)
+                    placed.append(f'Block({tx}, {ty}, type="{block_type}")')
+
+    # ----------------- Deleting blocks (СКМ) -----------------
+    if middle:
+        bx = int((mx - cam[0]) // TILE_SIZE)
+        by = int((my - cam[1]) // TILE_SIZE)
+
+        for x in range(-brush_size, brush_size + 1):
+            for y in range(-brush_size, brush_size + 1):
+                tx = bx + x
+                ty = by + y
+
+                block = get_block(tx, ty)
+                if block:
+                    set_block(tx, ty, None)
+                    try: placed.remove((tx, ty))
+                    except: pass
+                    try: placed_doors.remove((tx, ty))
+                    except: pass
+
+    # ----------------- Player Movement -----------------
+    if not chatOpen:
+        keys = pygame.key.get_pressed()
+        mx = my = 0
+        Player.running = keys[pygame.K_LSHIFT]
+        if keys[pygame.K_d]: mx = Player.speed
+        if keys[pygame.K_a]: mx -= Player.speed
+        if keys[pygame.K_w]: my -= Player.speed
+        if keys[pygame.K_s]: my += Player.speed
+
+        if mx or my:
+            if not Player.cutscene or not Player.cutscene.restrict_movement:
+                if not Player.try_move(mx, my):
+                    if not Player.try_move(mx, 0):
+                        Player.try_move(0, my)
+
+        cam[0] = -Player.x + x_center
+        cam[1] = -Player.y + y_center
+        mx, my = pygame.mouse.get_pos()
+
+        lx = int(Player.looking_towards[0] // TILE_SIZE)
+        ly = int(Player.looking_towards[1] // TILE_SIZE)
+        if 0 <= lx < WORLD_CELLS_X and 0 <= ly < WORLD_CELLS_Y:
+            block = get_block(lx, ly)
+        else:
+            block = None
+
+        if block and block.interactable:
+            bx = block.rect.centerx
+            by = block.rect.centery
+            if math.hypot(Player.x - bx, Player.y - by) < 120:
+                crosshair_colour = (100, 255, 100)
+            else:
+                crosshair_colour = (255, 255, 255)
+        else:
+            crosshair_colour = (255, 255, 255)
+
+        dx = mx - (Player.x + cam[0])
+        dy = my - (Player.y + cam[1])
+        Player.looking_towards = [Player.x + dx, Player.y + dy]
+
+        if Player.mission:
+            Player.mission.update()
+
+additional_surf = pygame.Surface((1920, 1080), pygame.SRCALPHA)
+additional_surf.set_alpha(120)
+additional_surf2 = pygame.Surface((1920, 1080), pygame.SRCALPHA)
+additional_surf2.set_alpha(30)
+
+screen_overlay = pygame.Surface((1920, 1080), pygame.SRCALPHA)
+
+overlay_fading_away = False
+fading_away_speed = 5
+
+def stop_fading_away():
+    global overlay_fading_away
+    overlay_fading_away = True
+
+def overlay_colour(colour, start_fading_away_after=2, speed=5):
+    global overlay_fading_away, fading_away_speed
+    fading_away_speed = speed
+    overlay_fading_away = False
+    screen_overlay.fill(colour)
+    screen_overlay.set_alpha(255)
+    do(stop_fading_away, start_fading_away_after)
+
+
+
+# -------------------- Rendering --------------------
+def render():
+    screen.fill((20, 20, 20))
+    px = int(Player.x // TILE_SIZE)
+    py = int(Player.y // TILE_SIZE)
+    for line in lines[:]:
+        line["time_left"] -= dt
+        if line["time_left"] <= 0:
+            lines.remove(line)
+            continue
+        alpha = 255
+        if line["time_left"] < 0.2:
+            alpha = int(255 * (line["time_left"] / 0.2))
+        pygame.draw.line(opacity_50, (200, 200, 0, alpha), (line["x"] + cam[0], line["y"] + cam[1]), (line["end_x"] + cam[0], line["end_y"] + cam[1]), 3)
+    for x in range(px - 20, px + 20):
+        for y in range(py - 20, py + 20):
+            if 0 <= x < WORLD_CELLS_X and 0 <= y < WORLD_CELLS_Y:
+                block = get_block(x, y, return_dict=True)
+                if not block:
+                    continue
+                elif isinstance(block, Block):
+                    block.draw()
+                elif isinstance(block, Pickup):
+                    if not block.active:
+                        if time_now - block.last_picked_up > block.becomes_active_after:
+                            block.active = True
+                    else:
+                        block.draw()
+                elif isinstance(block, dict):
+                    block, pickup = block["block"], block["pickup"]
+                    block.draw()
+                    if not pickup.active:
+                        if time_now - pickup.last_picked_up > pickup.becomes_active_after:
+                            pickup.active = True
+                    else:
+                        pickup.draw()
+    
+    screen.blit(opacity_50, (0, 0))
+    opacity_50.fill((0, 0, 0, 0))
+
+    for entity in entities_set:
+        entity.draw()
+    for particle in list(particles):
+        particle.draw()
+
+    if not screen_overlay.get_alpha() < 10:
+        screen.blit(screen_overlay, (0, 0))
+        if overlay_fading_away:
+            screen_overlay.set_alpha(screen_overlay.get_alpha() - fading_away_speed)
+
+    screen.blit(particles_surf)
+    screen.blit(additional_surf)
+    screen.blit(additional_surf2)
+    additional_surf.fill((0, 0, 0, 0))
+    additional_surf2.fill((0, 0, 0, 0))
+    particles_surf.fill((0, 0, 0, 0))
+    draw_UI(px, py)
+    pygame.display.flip()
+
+# -------------------- Minimap & UI --------------------
+minimap_surf = pygame.Surface((1500, 1000), pygame.SRCALPHA)
+minimap_surf.fill((0, 0, 0))
+
+chat_surf = pygame.Surface((600, 380), pygame.SRCALPHA)
+chat_surf.fill((0, 0, 0, 0))
+
+chat_messages = []
+
+# draw only first 1000x1000 cells like before to avoid heavy work
+def update_minimap():
+    minimap_surf.fill((0, 0, 0))
+    for x in range(min(1000, WORLD_CELLS_X)):
+        for y in range(min(1000, WORLD_CELLS_Y)):
+            b = get_block(x, y)
+            if b:
+                b.draw_for_minimap(minimap_surf)
+
+map_y_center = 300//2+HEIGHT-310
+map_x_center = 300//2+10
+
+def veh():
+    alert(f"{px}, {py}")
+    return Vehicle(px+random.choice([-2, 2]), py+random.choice([-2, 2]))
+
+def draw_minimap():
+    screen.blit(minimap_surf, (10, HEIGHT-320), (-cam[0]*0.04+35+5-150, -cam[1]*0.04+20-10-150, 300, 300))
+
+def draw_UI(px, py):
+    global debug_text, chat_messages
+    # Chat input
+    pygame.draw.rect(screen, (50, 50, 50), (5, HEIGHT-320-5, 310, 330))
+
+    pygame.draw.rect(screen, (0, 125, 73), (10-2, HEIGHT-16, 150, 7))
+    pygame.draw.rect(screen, (16, 199, 123), (10-2, HEIGHT-16, Player.hp*1.5, 7))
+
+    pygame.draw.rect(screen, (17, 77, 117), (10+150+2, HEIGHT-16, 150, 7))
+    if Player.armour:
+        pygame.draw.rect(screen, (20, 125, 188), (10+150+2, HEIGHT-16, Player.armour*1.5, 7))
+
+
+    draw_minimap()
+
+
+    for obj in map_objs:
+        obj.draw_for_minimap()
+
+    #pygame.draw.circle(screen, (255, 0, 0), (map_x_center, map_y_center), 5)
+    if not Player.vehicle:
+        angle = Player.rotation
+    else:
+        angle = Player.vehicle.angle - 90
+    a = circularize(angle, 10)
+    b = circularize(angle-120, 5)
+    c = circularize(angle+120, 5)
+
+    point_a = map_x_center+a[0], map_y_center+a[1]
+    point_b = map_x_center+b[0], map_y_center+b[1]
+    point_c = map_x_center+c[0], map_y_center+c[1]
+
+
+    pygame.draw.polygon(screen, (100, 200, 100), (point_a, point_b, point_c), 0)
+
+
+
+    shadow = BIG_FONT.render(f"{Player.money}$", 1, (27, 150, 40))
+    a = BIG_FONT.render(f"{Player.money}$", 1, (38, 212, 56))
+    location = a.get_rect(topright=(WIDTH-20, 10))
+    for x in (-2, 0, 2):
+        for y in (-2, 0, 2):
+            screen.blit(shadow, (location.x+x, location.y+y))
+    screen.blit(a, location)
+
+    last_i = 0
+    for i in range(Player.weapon.magazines):
+        pygame.draw.rect(screen, (255, 255, 255), (WIDTH-i*30-60, HEIGHT-80, 20, 50))
+        last_i = i
+    
+    pygame.draw.rect(screen, (255, 255, 255), (WIDTH-(last_i+1)*30-60, HEIGHT-80, 20, 50), 2)
+    size = Player.weapon.ammo / Player.weapon.magazine_size
+    size = size * 50
+    pygame.draw.rect(screen, (255, 255, 255), (WIDTH-(last_i+1)*30-60, HEIGHT-size-30, 20, size))
+
+    if chatOpen:
+        pygame.draw.rect(screen, (255, 255, 255), (8, 398, 604, 39))
+        pygame.draw.rect(screen, (0, 0, 0), (10, 400, 600, 35))
+        text = FONT.render(chat, True, (255, 255, 255))
+        screen.blit(text, (15, 405))
+    else: # drawing cursor only when not chatOpen
+        mx, my = pygame.mouse.get_pos()
+        pygame.draw.circle(screen, (0, 0, 0), (mx, my), int(Player.recoil+5+3))
+        pygame.draw.circle(screen, (crosshair_colour), (mx, my), int(Player.recoil+5))
+    
+
+    #for key, value in Player.__dict__.items():
+    #    debug_text += f"{key}: {value}\n"
+
+    #debug_text_surf = FONT.render(debug_text, 1, (255, 255, 255, 125))
+    #screen.blit(debug_text_surf, (1500, 200))
+
+    #debug_text = ""
+
+    # limiting messages
+    if len(chat_messages) > 20:
+        chat_messages[:] = chat_messages[-20:]
+        # Тоді об'єкт списку не змінюється, лише його вміст.
+    for i, obj in enumerate(chat_messages[::-1]):
+        name, text = obj
+        surf = FONT.render(f"{name or "?"}: {text}", 1, (255, 255, 255))
+        chat_surf.blit(surf, (7, 360-i*20))
+
+    icon_pos = (WIDTH-250, 50)
+    if isinstance(Player.weapon, Punch):
+        screen.blit(fist_img, icon_pos)
+    if isinstance(Player.weapon, Pistol):
+        screen.blit(pistol_img, icon_pos)
+    if isinstance(Player.weapon, Rifle):
+        screen.blit(rifle_img, icon_pos)
+    if isinstance(Player.weapon, RPG):
+        screen.blit(RPG_img, icon_pos)
+
+
+    screen.blit(chat_surf, (7, 0))
+    chat_surf.fill((0, 0, 0, 0))
+
+    if Player.cutscene:
+        pygame.draw.rect(screen, (0, 0, 0), (0, 0, WIDTH, 200))
+        pygame.draw.rect(screen, (0, 0, 0), (0, HEIGHT-200, WIDTH, 200))
+
+    global alert_time, alert_started_at, alert_text
+    if alert_time:
+        if time_now - alert_started_at > alert_time:
+            alert_time = 0
+            alert_text = ""
+        else:
+            screen.blit(alert_surf, (0, 0))
+    
+    fps = int(Clock.get_fps())
+
+    # Відображаємо текст FPS
+    fps_text = FONT.render(f"FPS: {fps}", True, (255, 255, 0))
+    screen.blit(fps_text, (10, 10))
+
+    #if chatOpen:
+    #    chat_surf.set_alpha(255)
+    #else:
+    #    chat_surf.set_alpha(128)
+    
+
+
+
+# -------------------- Initialization & sample objects --------------------
+red_circle = pygame.Surface((15, 15), pygame.SRCALPHA)
+pygame.draw.circle(red_circle, (220, 20, 20), (7, 7), 7)
+
+green_circle = pygame.Surface((15, 15), pygame.SRCALPHA)
+pygame.draw.circle(green_circle, (20, 220, 20), (7, 7), 7)
+
+yellow_circle = pygame.Surface((15, 15), pygame.SRCALPHA)
+pygame.draw.circle(yellow_circle, (227, 237, 28), (7, 7), 7)
+
+pink_circle = pygame.Surface((15, 15), pygame.SRCALPHA)
+pygame.draw.circle(pink_circle, (207, 44, 50), (7, 7), 7)
+
+debug_text = ""
+chat = ""
+chatOpen = False
+rt = 0
+
+dt = 0.0
+pygame.mouse.set_visible(False)
+crosshair_colour = (255, 255, 255)
+cam = [0, 0]
+
+placed = []
+
+placed_doors = []
+
+# Instantiate player and some NPCs
+Player = Entity(120, 110, name="Player")
+Player.ai_update = lambda: None
+Player.pistol = Pistol(magazines=5)
+Player.rifle = Rifle(magazines=5)
+Player.punch = Punch()
+Player.RPG = RPG()
+Player.weapon = Player.punch
+
+Player.onMission = False
+Player.mission = None
+Player.objective = None
+Player.cutscene = None
+
+# Example NPCs
+test = Entity(110, 116)
+test.goal = (114, 110)
+test.name = "test"
+
+
+looped = Entity(112, 114, name="loop")
+looped.goals = [(113, 116), (113, 113)]
+looped.goals_loop = True
+
+a = Entity(116, 110)
+a.follow_player = True
+a.weapon = Pistol()
+a.name = "fires back"
+
+veh1 = Vehicle(110, 107)
+
+veh2 = Vehicle(110, 110, type="police")
+
+
+# Place a couple pickups
+Pickup(107, 102, type="health")
+Pickup(109, 105, type="tp", to=(120, 120))
+
+def remove_entities(mission):
+    for e in mission.entities:
+        e.remove()
+
+class Mission:
+    def __init__(self, name, objectives, on_start=None, on_end=None):
+        self.objectives = objectives
+        self.name = name
+        self.on_start = on_start
+        self.on_end = on_end
+        self.entities = set()
+    def start(self):
+        if self.on_start:
+            self.on_start()
+        Player.onMission = True
+        Player.mission = self
+        alert(self.name, True)
+        Player.objective = self.objectives[0]
+        self.objective = self.objectives[0]
+        if self.objective.on_start:
+            self.objective.on_start()
+        self.current_objective_number = 0
+    def update(self):
+        if self.objective.check_for_completion():
+            self.objective.on_finish()
+            self.current_objective_number += 1
+            if self.current_objective_number >= len(self.objectives):
+                self.complete()
+            else:
+                self.objective = self.objectives[self.current_objective_number]
+                self.objective.on_start()
+        if self.objective.check_for_fail():
+            self.fail()
+    def fail(self):
+        Player.onMission = False
+        Player.mission = None
+        alert(f"Миссия провалена")
+        do(lambda: remove_entities(self), 2)
+
+    def complete(self):
+        do(lambda: remove_entities(self), 2)
+        Player.onMission = False
+        Player.mission = None
+        mission_complete_sound.play()
+        overlay_colour((227, 237, 28, 100))
+        alert(f"Миссия выполнена", True)
+
+
+px, py = (0, 0)
+
+def always_False():
+    return False
+
+class Objective:
+    def __init__(self, type=None, obj=None, repr=None, check_for_completion=None, check_for_fail=always_False, on_start=None, on_finish=None, update=None):
+        self.type = type
+        self.repr = repr
+        self.obj = obj
+        self.check_for_completion = check_for_completion
+        self.check_for_fail = check_for_fail
+        self.on_start_user_func = on_start
+        self.on_finish_user_func = on_finish
+        self.map_objs = set()
+        self.update = update
+        # далі: апішки для заготовлених тайпів
+        
+        if self.check_for_completion:
+            return # тобто вже знаємо (нам пояснили) як перевіряти він і фейл задачі, далі вказувати не треба
+        match self.type:
+            # трошки готових апішок
+            case "goto":
+                if isinstance(self.obj, tuple):
+                    self.obj = self.obj[0] * 50, self.obj[1] * 50 # переводимо в пікселі
+                    def check_for_completion():
+                        print(abs(px - obj[0]), abs(py - obj[1]))
+                        if abs(px - obj[0]) <= 1 and abs(py - obj[1]) <= 1:# so if in a close enough radius
+                            Player.goal = None
+                            return True
+                if isinstance(self.obj, Entity):
+                    def check_for_completion():
+                        x, y = int(obj.x//50), int(obj.y//50)
+                        Player.goal = (x, y)
+                        if abs(px - x) <= 1 and abs(py - y) <= 1:# so if in a close enough radius
+                            Player.goal = None
+                            return True
+                self.check_for_completion = check_for_completion
+            case "kill":
+                if isinstance(self.obj, Entity):
+                    self.obj = {self.obj}
+
+                def check_for_completion():
+                    if not self.obj:
+                        return True
+
+                self.check_for_completion = check_for_completion
+
+
+            case "pickup":
+                if isinstance(self.obj, Pickup):
+                    self.obj = {self.obj}
+                def check_for_completion():
+                    if not self.obj:
+                        return True
+
+                self.check_for_completion = check_for_completion
+            case _:
+                raise NotImplementedError("check_for_completion() not specified for custom type")
+    def on_start(self):
+        alert(self)
+        if self.type:
+            match self.type:
+                case "goto":
+                    if isinstance(self.obj, tuple):
+                        self.map_objs.add(Map_obj(yellow_circle, self.obj[0], self.obj[1], precise=True))
+                    if isinstance(self.obj, Entity):
+                        self.map_objs.add(Map_obj(yellow_circle, entity=self.obj, precise=True))
+                case "kill":
+                    if isinstance(self.obj, set):
+                        for obj in self.obj:
+                            self.map_objs.add(Map_obj(red_circle, entity=obj, precise=True))
+                case "pickup":
+                    if isinstance(self.obj, set):
+                        for obj in self.obj:
+                            self.map_objs.add(Map_obj(green_circle, obj.x, obj.y))
+        if self.on_start_user_func:
+            self.on_start_user_func()
+    def on_finish(self):
+        for obj in self.map_objs:
+            obj.delete()
+        self.map_objs.clear()
+        if self.on_finish_user_func:
+            self.on_finish_user_func()
+        del self
+    def __str__(self):
+        if not self.repr:
+            if self.type == "goto":
+                return f"Идите к: {self.obj if isinstance(self.obj, tuple) else self.obj.name or "Незнакомец"}"
+            if self.type == "kill":
+                if isinstance(self.obj, set):
+                    for obj in self.obj:
+                        return f"Убейте {obj.name or "Незнакомец"}"
+                else:
+                    return f"Убейте {self.obj.name or "Незнакомец"}"
+            if self.type == "pickup":
+                if isinstance(self.obj, set):
+                    obj = next(iter(self.obj))
+                    return f"Подберите {obj.type} на {obj.x, obj.y}"
+                else:
+                    return f"Подберите {self.obj.type} на {self.obj.x, self.obj.y}"
+            else:
+                return "unspecified self.repr"
+        else:
+            return self.repr
+map_objs = set()
+
+class Map_obj:
+    def __init__(self, surf: pygame.Surface, x=0, y=0, entity=None, colour=(227, 237, 28), precise=False):
+        self.colour = colour
+        self.entity = entity
+        self.surf = surf if surf else yellow_circle
+        self.rect = self.surf.get_rect()
+        if precise:
+            self.x = x - self.rect.width//2
+            self.y = y - self.rect.height//2
+        else:
+            self.x = (x * TILE_SIZE) - self.rect.width//2
+            self.y = (y * TILE_SIZE) - self.rect.height//2
+        map_objs.add(self)
+    def draw_for_minimap(self, center=(160, HEIGHT - 320 + 150)):
+        # координати відносно гравця в тайлах
+        if self.entity:
+            dx = (self.entity.x - Player.x) / TILE_SIZE
+            dy = (self.entity.y - Player.y) / TILE_SIZE
+        else:
+            dx = (self.x - Player.x) / TILE_SIZE
+            dy = (self.y - Player.y) / TILE_SIZE
+
+        # масштабування
+        dx *= 2
+        dy *= 2
+
+        # обмеження по краям міні-карти
+        dx = max(-150, min(dx, 150))
+        dy = max(-150, min(dy, 150))
+        
+
+        # центр міні-карти на екрані
+        map_cx = center[0]
+        map_cy = center[1]
+
+        screen.blit(self.surf, (map_cx + dx-4, map_cy + dy+7)) # +10 cause it is offsetted for some unknown reason
+    def draw_for_pause_map(self, surf, scale):
+
+        if self.entity:
+            dx, dy = self.entity.x, self.entity.y
+        else:
+            dx, dy = self.x, self.y
+        print((dx, dy))
+        surf.blit(self.surf, (dx*0.04*scale+50, dy*0.04*scale+200))
+        # лютейший піздец але інакше я хз як зробити, офсети ненормальні
+    def delete(self):
+        if self in map_objs:
+            map_objs.remove(self)
+            
+
+class Cutscene:
+    def __init__(self, scenario: callable, restrict_movement=True): # do()...
+        self.scenario = scenario
+        self.restrict_movement = restrict_movement
+    def play(self):
+        Player.cutscene = self
+        self.scenario()
+        
+def stop_cutscene():
+    Player.cutscene = None
+
+def play_mission_1():
+    follow_entity = Entity(200, 120)
+    follow_entity.name = "jackson"
+
+
+    test_obj = Objective("goto", follow_entity)
+
+    def temp():
+        a.say("Иди к джексону")
+        do(lambda: a.say("Без лишних вопросов"), 2)
+        do(lambda: stop_cutscene(), 4)
+
+    cutscene1 = Cutscene(temp)
+
+    test_mission = Mission("goto test", [test_obj], on_start=cutscene1.play)
+
+    test_mission.entities.add(follow_entity)
+    test_mission.start()
+
+Pickup(116, 105, type="mission", play_mission=play_mission_1)
+
+def play_mission_2():
+    kill_entity = Entity(px+10, 120)
+    kill_entity.name = "ron"
+
+    kill_entity.goal = (200, 200)
+
+    test_obj = Objective("kill", kill_entity)
+
+    def temp():
+        a.say("убей его")
+        do(lambda: a.say("Без лишних вопросов"), 2)
+        do(lambda: stop_cutscene(), 4)
+
+    cutscene2 = Cutscene(temp)
+
+    test_mission = Mission("kill test", [test_obj], on_start=cutscene2.play)
+
+    test_mission.entities.add(kill_entity)
+    test_mission.start()
+
+Pickup(112, 105, type="mission", play_mission=play_mission_2)
+
+
+def play_mission_3():
+    test_obj = Objective("pickup", get_block(107, 102))
+
+    def temp():
+        a.say("возьми здоровье")
+        do(lambda: a.say("Без лишних вопросов"), 2)
+        do(lambda: stop_cutscene(), 4)
+
+    cutscene3 = Cutscene(temp)
+
+    test_mission = Mission("goto test", [test_obj], on_start=cutscene3.play)
+
+    test_mission.start()
+
+Pickup(120, 105, type="mission", play_mission=play_mission_3)
+
+
+
+# Place blocks and doors from your init lists
+
+map_surf = pygame.image.load("assets/map/map.png").convert()
+
+pixel_colour_to_block_type = {
+    (0, 0, 0): None,
+    (52, 107, 235): "water",
+    (40, 40, 40): "road",
+    (220, 220, 220): "light_road",
+    (100, 100, 100): "",
+    (145, 94, 39): "door_bottom",
+    (110, 71, 29): "door_top",
+    (156, 113, 67): "door_left",
+    (110, 80, 48): "door_right",
+}
+
+def load_map():
+    for x in range(WORLD_CELLS_X):
+        for y in range(WORLD_CELLS_Y):
+            pixel = map_surf.get_at((x, y))
+            rgb = pixel.r, pixel.g, pixel.b
+            try:
+                block_type = pixel_colour_to_block_type[rgb]
+            except KeyError as e:
+                print(e)
+                block_type = None
+            if block_type is None:
+                continue
+            else:
+                Block(x, y, type=block_type)
+
+load_map()
+
+update_minimap()
+
+Pickup(130, 107, type="mission", play_mission=play_mission_3)
+
+def on_quit():
+    profiler.disable()
+
+    # Створюємо об’єкт Stats
+    stats = pstats.Stats(profiler)
+
+    # Сортуємо по "cumtime" (сукупний час у функції + дочірні виклики)
+    stats.sort_stats("cumtime")
+
+    # Друкуємо топ-20 функцій
+    stats.print_stats(20)
+
+    stats.dump_stats("profile.prof")
+
+# -------------------- Main loop --------------------
+def main():
+    while True:
+        global px, py, time_now, dt
+        px, py = int(Player.x//50), int(Player.y//50)
+        time_now = time.time() # щоб в фор лупі не обходити
+        update_game_state()
+        render()
+        dt = Clock.tick(60) / 1000.0
+
+if __name__ == "__main__":
+    main()
